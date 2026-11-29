@@ -1,0 +1,603 @@
+﻿import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:http/http.dart' as http;
+import 'package:intl/intl.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:timezone/data/latest_all.dart' as tz;
+import 'package:timezone/timezone.dart' as tz;
+
+final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin =
+    FlutterLocalNotificationsPlugin();
+
+// Arka planda bildirimdeki "Kıldım" butonuna basıldığında tetiklenen fonksiyon
+@pragma('vm:entry-point')
+void notificationTapBackground(NotificationResponse response) async {
+  if (response.actionId == 'KILDIM_ACTION' && response.payload != null) {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    await prefs.setBool(response.payload!, true);
+    if (response.id != null) {
+      await flutterLocalNotificationsPlugin.cancel(response.id!);
+    }
+  }
+}
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  tz.initializeTimeZones();
+  tz.setLocalLocation(tz.getLocation('Europe/Istanbul'));
+
+  const AndroidInitializationSettings initAndroid =
+      AndroidInitializationSettings('@mipmap/ic_launcher');
+  const InitializationSettings initSettings =
+      InitializationSettings(android: initAndroid);
+
+  await flutterLocalNotificationsPlugin.initialize(
+    initSettings,
+    onDidReceiveNotificationResponse: (NotificationResponse response) async {
+      if (response.actionId == 'KILDIM_ACTION' && response.payload != null) {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool(response.payload!, true);
+        if (response.id != null) {
+          await flutterLocalNotificationsPlugin.cancel(response.id!);
+        }
+      }
+    },
+    onDidReceiveBackgroundNotificationResponse: notificationTapBackground,
+  );
+
+  // Android 13+ bildirim ve tam zamanlı alarm izinlerini iste
+  final androidImpl = flutterLocalNotificationsPlugin
+      .resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
+  await androidImpl?.requestNotificationsPermission();
+  await androidImpl?.requestExactAlarmsPermission();
+
+  runApp(const NamazTakipApp());
+}
+
+class NamazTakipApp extends StatelessWidget {
+  const NamazTakipApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Namaz Takip',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF1B365D), // Lacivert
+          secondary: const Color(0xFFD4AF37), // Altın
+        ),
+        useMaterial3: true,
+      ),
+      home: const MainNavigationScreen(),
+    );
+  }
+}
+
+class MainNavigationScreen extends StatefulWidget {
+  const MainNavigationScreen({super.key});
+
+  @override
+  State<MainNavigationScreen> createState() => _MainNavigationScreenState();
+}
+
+class _MainNavigationScreenState extends State<MainNavigationScreen>
+    with WidgetsBindingObserver {
+  int _selectedIndex = 0;
+  String _selectedCity = 'Istanbul';
+  Map<String, String> _todayTimes = {};
+  Map<String, bool> _todayStatus = {};
+  bool _isLoading = true;
+
+  final List<String> _cities = [
+    'Adana', 'Adiyaman', 'Afyonkarahisar', 'Agri', 'Aksaray', 'Amasya', 'Ankara',
+    'Antalya', 'Ardahan', 'Artvin', 'Aydin', 'Balikesir', 'Bartin', 'Batman',
+    'Bayburt', 'Bilecik', 'Bingol', 'Bitlis', 'Bolu', 'Burdur', 'Bursa',
+    'Canakkale', 'Cankiri', 'Corum', 'Denizli', 'Diyarbakir', 'Duzce', 'Edirne',
+    'Elazig', 'Erzincan', 'Erzurum', 'Eskisehir', 'Gaziantep', 'Giresun',
+    'Gumushane', 'Hakkari', 'Hatay', 'Igdir', 'Isparta', 'Istanbul', 'Izmir',
+    'Kahramanmaras', 'Karabuk', 'Karaman', 'Kars', 'Kastamonu', 'Kayseri',
+    'Kilis', 'Kirikkale', 'Kirklareli', 'Kirsehir', 'Kocaeli', 'Konya',
+    'Kutahya', 'Malatya', 'Manisa', 'Mardin', 'Mersin', 'Mugla', 'Mus',
+    'Nevsehir', 'Nigde', 'Ordu', 'Osmaniye', 'Rize', 'Sakarya', 'Samsun',
+    'Sanliurfa', 'Siirt', 'Sinop', 'Sirnak', 'Sivas', 'Tekirdag', 'Tokat',
+    'Trabzon', 'Tunceli', 'Usak', 'Van', 'Yalova', 'Yozgat', 'Zonguldak'
+  ];
+
+  final List<String> _vakitKeys = ['Fajr', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'];
+  final Map<String, String> _vakitNames = {
+    'Fajr': 'Sabah (İmsak)',
+    'Dhuhr': 'Öğle',
+    'Asr': 'İkindi',
+    'Maghrib': 'Akşam',
+    'Isha': 'Yatsı',
+  };
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _initData();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  // Uygulama ön plana geldiğinde bildirimden işaretlenenleri güncelle
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _loadTodayStatus();
+    }
+  }
+
+  Future<void> _initData() async {
+    final prefs = await SharedPreferences.getInstance();
+    setState(() {
+      _selectedCity = prefs.getString('selected_city') ?? 'Istanbul';
+    });
+    await _fetchPrayerTimes();
+  }
+
+  String _todayStr() => DateFormat('yyyy-MM-dd').format(DateTime.now());
+
+  Future<void> _fetchPrayerTimes() async {
+    setState(() => _isLoading = true);
+    final prefs = await SharedPreferences.getInstance();
+    final today = _todayStr();
+    final cacheKey = 'times_${_selectedCity}_$today';
+
+    String? cached = prefs.getString(cacheKey);
+    if (cached != null) {
+      final decoded = Map<String, String>.from(jsonDecode(cached));
+      setState(() {
+        _todayTimes = decoded;
+        _isLoading = false;
+      });
+      await _loadTodayStatus();
+      await _scheduleSmartNotifications();
+      return;
+    }
+
+    try {
+      // Method 13: Diyanet / Türkiye Hassas Hesaplama Metodu
+      final url = Uri.parse(
+          'https://api.aladhan.com/v1/timingsByCity?city=$_selectedCity&country=Turkey&method=13');
+      final response = await http.get(url);
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+        final timings = data['data']['timings'];
+        final Map<String, String> parsed = {
+          'Fajr': timings['Fajr'].toString().split(' ')[0],
+          'Sunrise': timings['Sunrise'].toString().split(' ')[0],
+          'Dhuhr': timings['Dhuhr'].toString().split(' ')[0],
+          'Asr': timings['Asr'].toString().split(' ')[0],
+          'Maghrib': timings['Maghrib'].toString().split(' ')[0],
+          'Isha': timings['Isha'].toString().split(' ')[0],
+        };
+        await prefs.setString(cacheKey, jsonEncode(parsed));
+        setState(() {
+          _todayTimes = parsed;
+          _isLoading = false;
+        });
+        await _loadTodayStatus();
+        await _scheduleSmartNotifications();
+      }
+    } catch (e) {
+      setState(() => _isLoading = false);
+    }
+  }
+
+  Future<void> _loadTodayStatus() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    final today = _todayStr();
+    final Map<String, bool> status = {};
+    for (var v in _vakitKeys) {
+      status[v] = prefs.getBool('status_${today}_$v') ?? false;
+    }
+    setState(() {
+      _todayStatus = status;
+    });
+  }
+
+  Future<void> _togglePrayer(String vakit, int index) async {
+    final prefs = await SharedPreferences.getInstance();
+    final today = _todayStr();
+    final key = 'status_${today}_$vakit';
+    final newVal = !(_todayStatus[vakit] ?? false);
+    await prefs.setBool(key, newVal);
+
+    if (newVal) {
+      // Kılındı işaretlendiyse ekrandaki o vaktin bildirimini anında sil
+      await flutterLocalNotificationsPlugin.cancel(100 + index);
+    }
+    await _loadTodayStatus();
+  }
+
+  // Vakit girdiğinde düşen, "Kıldım" butonlu ve vakit çıkınca otomatik silinen bildirimler
+  Future<void> _scheduleSmartNotifications() async {
+    if (_todayTimes.isEmpty) return;
+    final now = DateTime.now();
+    final today = _todayStr();
+
+    // Her vaktin bitiş saatini belirle (timeoutAfter için)
+    final Map<String, String> endTimes = {
+      'Fajr': _todayTimes['Sunrise'] ?? '07:00',
+      'Dhuhr': _todayTimes['Asr'] ?? '15:30',
+      'Asr': _todayTimes['Maghrib'] ?? '18:00',
+      'Maghrib': _todayTimes['Isha'] ?? '19:30',
+      'Isha': '23:59',
+    };
+
+    for (int i = 0; i < _vakitKeys.length; i++) {
+      final vakit = _vakitKeys[i];
+      if (_todayStatus[vakit] == true) continue;
+
+      final startParts = _todayTimes[vakit]!.split(':');
+      final startDt = DateTime(now.year, now.month, now.day,
+          int.parse(startParts[0]), int.parse(startParts[1]));
+
+      final endParts = endTimes[vakit]!.split(':');
+      final endDt = DateTime(now.year, now.month, now.day,
+          int.parse(endParts[0]), int.parse(endParts[1]));
+
+      final durationMs = endDt.difference(startDt).inMilliseconds;
+      if (durationMs <= 0) continue;
+
+      final payloadKey = 'status_${today}_$vakit';
+
+      final androidDetails = AndroidNotificationDetails(
+        'namaz_vakit_kanali',
+        'Namaz Vakti Bildirimleri',
+        channelDescription: 'Etkileşimli namaz vakti hatırlatıcıları',
+        importance: Importance.max,
+        priority: Priority.high,
+        ongoing: true, // Kullanıcı kaydırıp yanlışlıkla silemez
+        autoCancel: false,
+        timeoutAfter: durationMs, // Vakit çıkınca bildirim kendiliğinden silinir
+        actions: <AndroidNotificationAction>[
+          const AndroidNotificationAction(
+            'KILDIM_ACTION',
+            '✓ Kıldım',
+            showsUserInterface: false,
+            cancelNotification: true,
+          ),
+        ],
+      );
+
+      if (startDt.isAfter(now)) {
+        await flutterLocalNotificationsPlugin.zonedSchedule(
+          100 + i,
+          '${_vakitNames[vakit]} Vakti Girdi (${_todayTimes[vakit]})',
+          'Vakit çıkmadan kılıp işaretleyebilirsin.',
+          tz.TZDateTime.from(startDt, tz.local),
+          NotificationDetails(android: androidDetails),
+          androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+          uiLocalNotificationDateInterpretation:
+              UILocalNotificationDateInterpretation.absoluteTime,
+          payload: payloadKey,
+        );
+      }
+    }
+  }
+
+  // Test amaçlı anında örnek bildirim gönderme
+  Future<void> _sendTestNotification() async {
+    final today = _todayStr();
+    final androidDetails = AndroidNotificationDetails(
+      'namaz_vakit_kanali',
+      'Namaz Vakti Bildirimleri',
+      importance: Importance.max,
+      priority: Priority.high,
+      ongoing: true,
+      autoCancel: false,
+      timeoutAfter: 60000, // Test için 1 dakika sonra otomatik kaybolur
+      actions: <AndroidNotificationAction>[
+        const AndroidNotificationAction(
+          'KILDIM_ACTION',
+          '✓ Kıldım',
+          showsUserInterface: false,
+          cancelNotification: true,
+        ),
+      ],
+    );
+
+    await flutterLocalNotificationsPlugin.show(
+      999,
+      'Test: Öğle Vakti Girdi',
+      'Kıldım butonuna basınca anında silinir, basmazsan 1 dk sonra gider.',
+      NotificationDetails(android: androidDetails),
+      payload: 'status_${today}_Dhuhr',
+    );
+  }
+
+  void _showCityPicker() {
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) {
+        return ListView.builder(
+          itemCount: _cities.length,
+          itemBuilder: (context, idx) {
+            final city = _cities[idx];
+            return ListTile(
+              title: Text(city),
+              trailing: city == _selectedCity
+                  ? const Icon(Icons.check, color: Color(0xFF1B365D))
+                  : null,
+              onTap: () async {
+                final prefs = await SharedPreferences.getInstance();
+                await prefs.setString('selected_city', city);
+                setState(() => _selectedCity = city);
+                if (mounted) Navigator.pop(ctx);
+                await _fetchPrayerTimes();
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = [
+      _buildTodayPage(),
+      StatsAndKazaPage(vakitKeys: _vakitKeys, vakitNames: _vakitNames),
+    ];
+
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF1B365D),
+        foregroundColor: Colors.white,
+        title: const Text('Namaz Takip'),
+        actions: [
+          TextButton.icon(
+            onPressed: _showCityPicker,
+            icon: const Icon(Icons.location_on, color: Color(0xFFD4AF37)),
+            label: Text(
+              _selectedCity,
+              style: const TextStyle(color: Colors.white),
+            ),
+          ),
+        ],
+      ),
+      body: pages[_selectedIndex],
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _selectedIndex,
+        onDestinationSelected: (idx) => setState(() => _selectedIndex = idx),
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.access_time),
+            label: 'Bugün',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.bar_chart),
+            label: 'İstatistik & Kaza',
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTodayPage() {
+    if (_isLoading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    int completedCount =
+        _todayStatus.values.where((element) => element == true).length;
+
+    return RefreshIndicator(
+      onRefresh: _fetchPrayerTimes,
+      child: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Card(
+            color: const Color(0xFF1B365D),
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                children: [
+                  Text(
+                    DateFormat('dd MMMM yyyy').format(DateTime.now()),
+                    style: const TextStyle(color: Colors.white70, fontSize: 14),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Bugün $completedCount / 5 Vakit Kılındı',
+                    style: const TextStyle(
+                      color: Color(0xFFD4AF37),
+                      fontSize: 20,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          ...List.generate(_vakitKeys.length, (index) {
+            final vakit = _vakitKeys[index];
+            final time = _todayTimes[vakit] ?? '--:--';
+            final isDone = _todayStatus[vakit] ?? false;
+
+            return Card(
+              margin: const EdgeInsets.only(bottom: 10),
+              child: ListTile(
+                leading: CircleAvatar(
+                  backgroundColor:
+                      isDone ? Colors.green : const Color(0xFF1B365D),
+                  child: Icon(
+                    isDone ? Icons.check : Icons.mosque,
+                    color: Colors.white,
+                  ),
+                ),
+                title: Text(
+                  _vakitNames[vakit]!,
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    decoration: isDone ? TextDecoration.lineThrough : null,
+                  ),
+                ),
+                subtitle: Text('Vakit: $time'),
+                trailing: Checkbox(
+                  value: isDone,
+                  activeColor: Colors.green,
+                  onChanged: (_) => _togglePrayer(vakit, index),
+                ),
+                onTap: () => _togglePrayer(vakit, index),
+              ),
+            );
+          }),
+          const SizedBox(height: 16),
+          OutlinedButton.icon(
+            onPressed: _sendTestNotification,
+            icon: const Icon(Icons.notifications_active),
+            label: const Text('Üst Bildirim Testi Gönder'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class StatsAndKazaPage extends StatefulWidget {
+  final List<String> vakitKeys;
+  final Map<String, String> vakitNames;
+
+  const StatsAndKazaPage({
+    super.key,
+    required this.vakitKeys,
+    required this.vakitNames,
+  });
+
+  @override
+  State<StatsAndKazaPage> createState() => _StatsAndKazaPageState();
+}
+
+class _StatsAndKazaPageState extends State<StatsAndKazaPage> {
+  int _totalPrayed = 0;
+  int _totalMissed = 0;
+  Map<String, int> _manualKaza = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _calculateStats();
+  }
+
+  Future<void> _calculateStats() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    final keys = prefs.getKeys();
+
+    int prayed = 0;
+    int missed = 0;
+    final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+
+    for (var k in keys) {
+      if (k.startsWith('status_')) {
+        bool val = prefs.getBool(k) ?? false;
+        if (val) {
+          prayed++;
+        } else if (!k.contains(today)) {
+          missed++;
+        }
+      }
+    }
+
+    final Map<String, int> kazaMap = {};
+    for (var v in widget.vakitKeys) {
+      kazaMap[v] = prefs.getInt('kaza_$v') ?? 0;
+    }
+
+    setState(() {
+      _totalPrayed = prayed;
+      _totalMissed = missed;
+      _manualKaza = kazaMap;
+    });
+  }
+
+  Future<void> _updateKaza(String vakit, int delta) async {
+    final prefs = await SharedPreferences.getInstance();
+    int current = _manualKaza[vakit] ?? 0;
+    int updated = (current + delta).clamp(0, 99999);
+    await prefs.setInt('kaza_$vakit', updated);
+    await _calculateStats();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    int total = _totalPrayed + _totalMissed;
+    double rate = total == 0 ? 100 : (_totalPrayed / total) * 100;
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Card(
+          color: const Color(0xFF1B365D),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                _statItem('Kılınan', '$_totalPrayed', Colors.greenAccent),
+                _statItem('Başarı', '%${rate.toStringAsFixed(0)}',
+                    const Color(0xFFD4AF37)),
+                _statItem('Kaçırılan', '$_totalMissed', Colors.redAccent),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 20),
+        const Text(
+          'Kaza Namazı Çetelesi',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 8),
+        ...widget.vakitKeys.map((v) {
+          return Card(
+            child: ListTile(
+              title: Text(widget.vakitNames[v]!),
+              subtitle: Text('Kalan Kaza: ${_manualKaza[v] ?? 0}'),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.remove_circle_outline,
+                        color: Colors.green),
+                    onPressed: () => _updateKaza(v, -1),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.add_circle_outline,
+                        color: Colors.red),
+                    onPressed: () => _updateKaza(v, 1),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }),
+      ],
+    );
+  }
+
+  Widget _statItem(String label, String value, Color color) {
+    return Column(
+      children: [
+        Text(value,
+            style: TextStyle(
+                fontSize: 24, fontWeight: FontWeight.bold, color: color)),
+        const SizedBox(height: 4),
+        Text(label, style: const TextStyle(color: Colors.white70)),
+      ],
+    );
+  }
+}
