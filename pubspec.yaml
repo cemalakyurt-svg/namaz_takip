@@ -1,7 +1,7 @@
 ﻿name: namaz_takip
-description: Kisisel Namaz Vakti ve Kaza Takip Uygulamasi
+description: Fazilet Takvimi Namaz Vakti ve Kaza Takip Uygulamasi
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
@@ -10,6 +10,7 @@ dependencies:
   flutter:
     sdk: flutter
   http: ^1.2.1
+  html: ^0.15.4
   shared_preferences: ^2.2.3
   flutter_local_notifications: ^17.2.2
   timezone: ^0.9.4
