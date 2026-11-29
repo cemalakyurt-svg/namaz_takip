@@ -9,55 +9,185 @@ import 'package:timezone/data/latest.dart' as tzdata;
 import 'package:timezone/timezone.dart' as tz;
 
 // ---------------------------------------------------------------------------
-// Veri
+// Sabitler
 // ---------------------------------------------------------------------------
 
-class City {
-  final String name;
-  final double lat;
-  final double lon;
-  const City(this.name, this.lat, this.lon);
-}
+const String kBase = 'https://fazilettakvimi.com';
 
-const List<City> kCities = [
-  City('İstanbul', 41.0082, 28.9784),
-  City('Ankara', 39.9334, 32.8597),
-  City('İzmir', 38.4237, 27.1428),
-  City('Bursa', 40.1885, 29.0610),
-  City('Antalya', 36.8969, 30.7133),
-  City('Adana', 37.0000, 35.3213),
-  City('Konya', 37.8746, 32.4932),
-  City('Gaziantep', 37.0662, 37.3833),
-  City('Şanlıurfa', 37.1591, 38.7969),
-  City('Kayseri', 38.7312, 35.4787),
-  City('Trabzon', 41.0027, 39.7168),
-  City('Diyarbakır', 37.9144, 40.2306),
-  City('Samsun', 41.2867, 36.3300),
-  City('Erzurum', 39.9000, 41.2700),
-  City('Eskişehir', 39.7767, 30.5206),
-  City('Mersin', 36.8121, 34.6415),
-  City('Van', 38.4891, 43.4089),
-  City('Malatya', 38.3552, 38.3095),
-  City('Sakarya', 40.7569, 30.3781),
-  City('Kocaeli', 40.7654, 29.9408),
-  City('Denizli', 37.7765, 29.0864),
-  City('Balıkesir', 39.6484, 27.8826),
-  City('Çanakkale', 40.1553, 26.4142),
-  City('Edirne', 41.6818, 26.5623),
-  City('Muğla', 37.2153, 28.3636),
-  City('Aydın', 37.8560, 27.8416),
-  City('Tekirdağ', 40.9780, 27.5110),
-  City('Sivas', 39.7477, 37.0179),
-  City('Hatay', 36.4018, 36.3498),
-  City('Manisa', 38.6191, 27.4289),
+/// Fazilet Takvimi'nin gosterdigi vakitler (sirayla).
+const List<String> kKeys = [
+  'imsak',
+  'sabah',
+  'gunes',
+  'ogle',
+  'ikindi',
+  'aksam',
+  'yatsi',
+];
+const List<String> kNames = [
+  'İmsak',
+  'Sabah',
+  'Güneş',
+  'Öğle',
+  'İkindi',
+  'Akşam',
+  'Yatsı',
 ];
 
-const List<String> kKeys = ['Fajr', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'];
-const List<String> kNames = ['İmsak', 'Öğle', 'İkindi', 'Akşam', 'Yatsı'];
+/// Takip edilen (kilinan) ve bildirim gonderilen vakitler.
+const Set<String> kTracked = {'sabah', 'ogle', 'ikindi', 'aksam', 'yatsi'};
 
 String two(int n) => n.toString().padLeft(2, '0');
 
 String dateKey(DateTime d) => '${d.year}-${two(d.month)}-${two(d.day)}';
+
+String normTime(String s) {
+  final List<String> p = s.split(':');
+  return '${two(int.parse(p[0]))}:${p[1]}';
+}
+
+String addMinutes(String hhmm, int add) {
+  final List<String> p = hhmm.split(':');
+  int total = int.parse(p[0]) * 60 + int.parse(p[1]) + add;
+  total = total % 1440;
+  return '${two(total ~/ 60)}:${two(total % 60)}';
+}
+
+String trLower(String s) {
+  return s.replaceAll('İ', 'i').replaceAll('I', 'ı').toLowerCase();
+}
+
+// ---------------------------------------------------------------------------
+// Fazilet Takvimi veri katmani
+// ---------------------------------------------------------------------------
+
+class Place {
+  final String slug;
+  final String name;
+  const Place(this.slug, this.name);
+}
+
+Future<String> fetchHtml(String path) async {
+  final http.Response res = await http.get(
+    Uri.parse('$kBase$path'),
+    headers: <String, String>{
+      'User-Agent': 'Mozilla/5.0 (Linux; Android 14) NamazTakip/1.0',
+      'Accept-Language': 'tr-TR,tr;q=0.9',
+    },
+  ).timeout(const Duration(seconds: 20));
+  if (res.statusCode != 200) {
+    throw Exception('HTTP ${res.statusCode}');
+  }
+  return utf8.decode(res.bodyBytes);
+}
+
+String stripTags(String s) {
+  return s
+      .replaceAll(RegExp(r'<[^>]*>'), ' ')
+      .replaceAll('&amp;', '&')
+      .replaceAll('&#x27;', "'")
+      .replaceAll('&#39;', "'")
+      .replaceAll('&nbsp;', ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+}
+
+List<Place> parsePlaces(String html, {String? ilSlug}) {
+  final String pattern = ilSlug == null
+      ? r'<a\s[^>]*?href="(?:https?://fazilettakvimi\.com)?/tr/namaz-vakitleri/([a-z0-9-]+)/?"[^>]*>(.*?)</a>'
+      : r'<a\s[^>]*?href="(?:https?://fazilettakvimi\.com)?/tr/namaz-vakitleri/' +
+          RegExp.escape(ilSlug) +
+          r'/([a-z0-9-]+)/?"[^>]*>(.*?)</a>';
+  final RegExp re = RegExp(pattern, dotAll: true);
+  final Set<String> seen = <String>{};
+  final List<Place> result = <Place>[];
+  for (final RegExpMatch m in re.allMatches(html)) {
+    final String slug = m.group(1)!;
+    final String name = stripTags(m.group(2)!);
+    if (slug == 'turkiye' || name.isEmpty || seen.contains(slug)) continue;
+    seen.add(slug);
+    result.add(Place(slug, name));
+  }
+  return result;
+}
+
+Future<List<Place>> _cachedPlaces(
+  String cacheKey,
+  Future<List<Place>> Function() fetcher,
+  int minCount,
+) async {
+  final SharedPreferences prefs = await SharedPreferences.getInstance();
+  final String? cached = prefs.getString(cacheKey);
+  if (cached != null) {
+    try {
+      final List<dynamic> raw = jsonDecode(cached) as List<dynamic>;
+      final List<Place> list = raw
+          .map((dynamic e) => Place(e[0].toString(), e[1].toString()))
+          .toList();
+      if (list.length >= minCount) return list;
+    } catch (_) {}
+  }
+  final List<Place> fresh = await fetcher();
+  if (fresh.length < minCount) {
+    throw Exception('Liste okunamadı');
+  }
+  await prefs.setString(
+    cacheKey,
+    jsonEncode(fresh.map((Place p) => <String>[p.slug, p.name]).toList()),
+  );
+  return fresh;
+}
+
+Future<List<Place>> loadIller() {
+  return _cachedPlaces('iller_v1', () async {
+    final String html = await fetchHtml('/tr/namaz-vakitleri/turkiye/');
+    return parsePlaces(html);
+  }, 70);
+}
+
+Future<List<Place>> loadIlceler(String ilSlug) {
+  return _cachedPlaces('ilceler_v1_$ilSlug', () async {
+    final String html = await fetchHtml('/tr/namaz-vakitleri/$ilSlug/');
+    final List<Place> list = parsePlaces(html, ilSlug: ilSlug);
+    return <Place>[const Place('', 'Merkez'), ...list];
+  }, 1);
+}
+
+Map<String, String>? parseTimes(String html) {
+  final String text = stripTags(html);
+
+  // 1) Sayfadaki 7 vakitlik liste (Sabah dahil).
+  final RegExp full = RegExp(
+    r'İmsak\s*(\d{1,2}:\d{2})\s*Sabah\s*(\d{1,2}:\d{2})\s*Güneş\s*(\d{1,2}:\d{2})\s*Öğle\s*(\d{1,2}:\d{2})\s*İkindi\s*(\d{1,2}:\d{2})\s*Akşam\s*(\d{1,2}:\d{2})\s*Yatsı\s*(\d{1,2}:\d{2})',
+  );
+  final RegExpMatch? m = full.firstMatch(text);
+  if (m != null) {
+    final Map<String, String> r = <String, String>{};
+    for (int i = 0; i < kKeys.length; i++) {
+      r[kKeys[i]] = normTime(m.group(i + 1)!);
+    }
+    return r;
+  }
+
+  // 2) Yedek: aciklama metni (Sabah yok, imsak + 20 dk).
+  final RegExp short = RegExp(
+    r'İmsak\s*(\d{1,2}:\d{2}),\s*Güneş\s*(\d{1,2}:\d{2}),\s*Öğle\s*(\d{1,2}:\d{2}),\s*İkindi\s*(\d{1,2}:\d{2}),\s*Akşam\s*(\d{1,2}:\d{2}),\s*Yatsı\s*(\d{1,2}:\d{2})',
+  );
+  final RegExpMatch? s = short.firstMatch(text);
+  if (s != null) {
+    final String imsak = normTime(s.group(1)!);
+    return <String, String>{
+      'imsak': imsak,
+      'sabah': addMinutes(imsak, 20),
+      'gunes': normTime(s.group(2)!),
+      'ogle': normTime(s.group(3)!),
+      'ikindi': normTime(s.group(4)!),
+      'aksam': normTime(s.group(5)!),
+      'yatsi': normTime(s.group(6)!),
+    };
+  }
+  return null;
+}
 
 // ---------------------------------------------------------------------------
 // Bildirimler
@@ -88,6 +218,7 @@ Future<void> scheduleAll(Map<String, String> times) async {
     await notifications.cancelAll();
     final tz.TZDateTime now = tz.TZDateTime.now(tz.local);
     for (int i = 0; i < kKeys.length; i++) {
+      if (!kTracked.contains(kKeys[i])) continue;
       final String? t = times[kKeys[i]];
       if (t == null) continue;
       final List<String> parts = t.split(':');
@@ -143,7 +274,7 @@ class NamazApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1B6B4A)),
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF8B734B)),
       ),
       home: const RootPage(),
     );
@@ -168,8 +299,7 @@ class _RootPageState extends State<RootPage> {
         selectedIndex: _tab,
         onDestinationSelected: (int i) => setState(() => _tab = i),
         destinations: const [
-          NavigationDestination(
-              icon: Icon(Icons.access_time), label: 'Bugün'),
+          NavigationDestination(icon: Icon(Icons.access_time), label: 'Bugün'),
           NavigationDestination(
               icon: Icon(Icons.bar_chart), label: 'İstatistik'),
         ],
@@ -179,7 +309,105 @@ class _RootPageState extends State<RootPage> {
 }
 
 // ---------------------------------------------------------------------------
-// Bugün sayfası
+// Il / ilce secici
+// ---------------------------------------------------------------------------
+
+class PlacePickerPage extends StatefulWidget {
+  final String title;
+  final Future<List<Place>> Function() loader;
+  const PlacePickerPage({super.key, required this.title, required this.loader});
+
+  @override
+  State<PlacePickerPage> createState() => _PlacePickerPageState();
+}
+
+class _PlacePickerPageState extends State<PlacePickerPage> {
+  List<Place> _all = <Place>[];
+  String _query = '';
+  bool _loading = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final List<Place> list = await widget.loader();
+      if (!mounted) return;
+      setState(() {
+        _all = list;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = 'Liste alınamadı. İnternet bağlantını kontrol et.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final String q = trLower(_query);
+    final List<Place> shown = _all
+        .where((Place p) => q.isEmpty || trLower(p.name).contains(q))
+        .toList();
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.title)),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _error != null
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(_error!),
+                      const SizedBox(height: 12),
+                      FilledButton(
+                          onPressed: _load, child: const Text('Tekrar dene')),
+                    ],
+                  ),
+                )
+              : Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: TextField(
+                        decoration: const InputDecoration(
+                          prefixIcon: Icon(Icons.search),
+                          hintText: 'Ara',
+                          border: OutlineInputBorder(),
+                        ),
+                        onChanged: (String v) => setState(() => _query = v),
+                      ),
+                    ),
+                    Expanded(
+                      child: ListView.builder(
+                        itemCount: shown.length,
+                        itemBuilder: (BuildContext c, int i) {
+                          return ListTile(
+                            title: Text(shown[i].name),
+                            onTap: () => Navigator.pop(context, shown[i]),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bugun sayfasi
 // ---------------------------------------------------------------------------
 
 class TodayPage extends StatefulWidget {
@@ -190,9 +418,10 @@ class TodayPage extends StatefulWidget {
 }
 
 class _TodayPageState extends State<TodayPage> {
-  int _cityIdx = 0;
+  String _locPath = 'istanbul';
+  String _locName = 'İstanbul';
   Map<String, String>? _times;
-  Set<int> _done = <int>{};
+  Set<String> _done = <String>{};
   bool _loading = true;
   String? _error;
   DateTime _now = DateTime.now();
@@ -219,46 +448,19 @@ class _TodayPageState extends State<TodayPage> {
       _error = null;
     });
     final SharedPreferences prefs = await SharedPreferences.getInstance();
-    _cityIdx = prefs.getInt('city') ?? 0;
-    if (_cityIdx < 0 || _cityIdx >= kCities.length) _cityIdx = 0;
+    _locPath = prefs.getString('loc_path') ?? 'istanbul';
+    _locName = prefs.getString('loc_name') ?? 'İstanbul';
 
-    final List<String> doneList =
-        prefs.getStringList('done_${dateKey(DateTime.now())}') ?? <String>[];
-    _done = doneList.map((String s) => int.parse(s)).toSet();
-
-    final City city = kCities[_cityIdx];
     final String today = dateKey(DateTime.now());
-    final String cacheKey = 'times_${city.name}_$today';
+    _done = (prefs.getStringList('done_$today') ?? <String>[]).toSet();
 
+    final String cacheKey = 'times_v2_${_locPath.replaceAll('/', '_')}_$today';
     Map<String, String>? result;
     try {
-      final DateTime d = DateTime.now();
-      final Uri uri = Uri.https(
-        'api.aladhan.com',
-        '/v1/timings/${two(d.day)}-${two(d.month)}-${d.year}',
-        <String, String>{
-          'latitude': city.lat.toString(),
-          'longitude': city.lon.toString(),
-          'method': '13',
-        },
-      );
-      final http.Response res =
-          await http.get(uri).timeout(const Duration(seconds: 15));
-      if (res.statusCode == 200) {
-        final dynamic body = jsonDecode(res.body);
-        final dynamic timings = body['data']['timings'];
-        final Map<String, String> parsed = <String, String>{};
-        for (final String k in kKeys) {
-          final Match? m =
-              RegExp(r'(\d{1,2}):(\d{2})').firstMatch(timings[k].toString());
-          if (m != null) {
-            parsed[k] = '${two(int.parse(m.group(1)!))}:${m.group(2)}';
-          }
-        }
-        if (parsed.length == kKeys.length) {
-          result = parsed;
-          await prefs.setString(cacheKey, jsonEncode(parsed));
-        }
+      final String html = await fetchHtml('/tr/namaz-vakitleri/$_locPath/');
+      result = parseTimes(html);
+      if (result != null) {
+        await prefs.setString(cacheKey, jsonEncode(result));
       }
     } catch (e) {
       debugPrint('Vakit alma hatasi: $e');
@@ -289,50 +491,49 @@ class _TodayPageState extends State<TodayPage> {
     await scheduleAll(result);
   }
 
-  Future<void> _toggle(int i, bool value) async {
+  Future<void> _toggle(String key, bool value) async {
     final SharedPreferences prefs = await SharedPreferences.getInstance();
     setState(() {
       if (value) {
-        _done.add(i);
+        _done.add(key);
       } else {
-        _done.remove(i);
+        _done.remove(key);
       }
     });
     await prefs.setStringList(
       'done_${dateKey(DateTime.now())}',
-      _done.map((int e) => e.toString()).toList(),
+      _done.toList(),
     );
   }
 
-  Future<void> _pickCity() async {
-    final int? picked = await showModalBottomSheet<int>(
-      context: context,
-      isScrollControlled: true,
-      builder: (BuildContext ctx) {
-        return DraggableScrollableSheet(
-          expand: false,
-          initialChildSize: 0.7,
-          builder: (BuildContext c, ScrollController controller) {
-            return ListView.builder(
-              controller: controller,
-              itemCount: kCities.length,
-              itemBuilder: (BuildContext c2, int i) {
-                return ListTile(
-                  title: Text(kCities[i].name),
-                  trailing: i == _cityIdx ? const Icon(Icons.check) : null,
-                  onTap: () => Navigator.pop(ctx, i),
-                );
-              },
-            );
-          },
-        );
-      },
+  Future<void> _pickLocation() async {
+    final Place? il = await Navigator.push<Place>(
+      context,
+      MaterialPageRoute<Place>(
+        builder: (BuildContext c) =>
+            PlacePickerPage(title: 'İl seç', loader: loadIller),
+      ),
     );
-    if (picked != null) {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.setInt('city', picked);
-      await _load();
+    if (il == null || !mounted) return;
+    final Place? ilce = await Navigator.push<Place>(
+      context,
+      MaterialPageRoute<Place>(
+        builder: (BuildContext c) => PlacePickerPage(
+          title: '${il.name} - ilçe seç',
+          loader: () => loadIlceler(il.slug),
+        ),
+      ),
+    );
+    if (ilce == null) return;
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    if (ilce.slug.isEmpty) {
+      await prefs.setString('loc_path', il.slug);
+      await prefs.setString('loc_name', il.name);
+    } else {
+      await prefs.setString('loc_path', '${il.slug}/${ilce.slug}');
+      await prefs.setString('loc_name', '${il.name} / ${ilce.name}');
     }
+    await _load();
   }
 
   DateTime _timeToday(String hhmm) {
@@ -343,15 +544,14 @@ class _TodayPageState extends State<TodayPage> {
 
   @override
   Widget build(BuildContext context) {
-    final City city = kCities[_cityIdx];
     return Scaffold(
       appBar: AppBar(
-        title: Text(city.name),
+        title: Text(_locName),
         actions: [
           IconButton(
             icon: const Icon(Icons.location_city),
-            tooltip: 'Şehir seç',
-            onPressed: _pickCity,
+            tooltip: 'İl / ilçe seç',
+            onPressed: _pickLocation,
           ),
           IconButton(
             icon: const Icon(Icons.refresh),
@@ -404,6 +604,11 @@ class _TodayPageState extends State<TodayPage> {
     final String countdown =
         '${two(left.inHours)}:${two(left.inMinutes % 60)}:${two(left.inSeconds % 60)}';
 
+    int doneCount = 0;
+    for (final String k in kTracked) {
+      if (_done.contains(k)) doneCount++;
+    }
+
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -426,37 +631,59 @@ class _TodayPageState extends State<TodayPage> {
           ),
         ),
         const SizedBox(height: 12),
-        for (int i = 0; i < kKeys.length; i++)
-          Card(
-            shape: i == nextIdx
-                ? RoundedRectangleBorder(
-                    side: BorderSide(
-                        color: Theme.of(context).colorScheme.primary,
-                        width: 2),
-                    borderRadius: BorderRadius.circular(12),
-                  )
-                : null,
-            child: CheckboxListTile(
-              value: _done.contains(i),
-              onChanged: (bool? v) => _toggle(i, v ?? false),
-              title: Text(kNames[i]),
-              subtitle: Text(_done.contains(i) ? 'Kılındı' : 'Bekliyor'),
-              secondary: Text(times[kKeys[i]]!,
-                  style: Theme.of(context).textTheme.titleLarge),
-            ),
-          ),
+        for (int i = 0; i < kKeys.length; i++) _row(i, times, nextIdx),
         const SizedBox(height: 8),
         Center(
-          child: Text('Bugün: ${_done.length}/5 vakit',
+          child: Text('Bugün: $doneCount/5 vakit',
               style: Theme.of(context).textTheme.bodyLarge),
         ),
+        const SizedBox(height: 4),
+        Center(
+          child: Text('Kaynak: Fazilet Takvimi',
+              style: Theme.of(context).textTheme.bodySmall),
+        ),
       ],
+    );
+  }
+
+  Widget _row(int i, Map<String, String> times, int nextIdx) {
+    final String key = kKeys[i];
+    final bool highlight = i == nextIdx;
+    final ShapeBorder? shape = highlight
+        ? RoundedRectangleBorder(
+            side: BorderSide(
+                color: Theme.of(context).colorScheme.primary, width: 2),
+            borderRadius: BorderRadius.circular(12),
+          )
+        : null;
+    final Text timeText =
+        Text(times[key]!, style: Theme.of(context).textTheme.titleLarge);
+
+    if (!kTracked.contains(key)) {
+      return Card(
+        shape: shape,
+        child: ListTile(
+          title: Text(kNames[i]),
+          subtitle: const Text('Bilgi'),
+          trailing: timeText,
+        ),
+      );
+    }
+    return Card(
+      shape: shape,
+      child: CheckboxListTile(
+        value: _done.contains(key),
+        onChanged: (bool? v) => _toggle(key, v ?? false),
+        title: Text(kNames[i]),
+        subtitle: Text(_done.contains(key) ? 'Kılındı' : 'Bekliyor'),
+        secondary: timeText,
+      ),
     );
   }
 }
 
 // ---------------------------------------------------------------------------
-// İstatistik sayfası
+// Istatistik sayfasi
 // ---------------------------------------------------------------------------
 
 class StatsPage extends StatefulWidget {
@@ -487,8 +714,8 @@ class _StatsPageState extends State<StatsPage> {
     for (int i = 6; i >= 0; i--) {
       final DateTime d = DateTime(today.year, today.month, today.day - i);
       days.add(d);
-      counts.add((prefs.getStringList('done_${dateKey(d)}') ?? <String>[])
-          .length);
+      counts.add(
+          (prefs.getStringList('done_${dateKey(d)}') ?? <String>[]).length);
     }
 
     int streak = 0;
@@ -496,7 +723,7 @@ class _StatsPageState extends State<StatsPage> {
       final DateTime d = DateTime(today.year, today.month, today.day - i);
       final int c =
           (prefs.getStringList('done_${dateKey(d)}') ?? <String>[]).length;
-      if (c == 5) {
+      if (c >= 5) {
         streak++;
       } else if (i == 0) {
         continue; // bugun henuz tamamlanmadiysa seriyi bozma
@@ -524,7 +751,15 @@ class _StatsPageState extends State<StatsPage> {
 
   @override
   Widget build(BuildContext context) {
-    const List<String> dayNames = ['Pzt', 'Sal', 'Çar', 'Per', 'Cum', 'Cmt', 'Paz'];
+    const List<String> dayNames = [
+      'Pzt',
+      'Sal',
+      'Çar',
+      'Per',
+      'Cum',
+      'Cmt',
+      'Paz'
+    ];
     return Scaffold(
       appBar: AppBar(title: const Text('İstatistik')),
       body: _loading
